@@ -1,0 +1,95 @@
+name: Deploy Portfolio
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-portfolio
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy Portfolio on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$VPS_USER@$VPS_HOST" 'bash -se' << 'EOF'
+
+          set -euo pipefail
+
+          export NVM_DIR="$HOME/.nvm"
+          source "$NVM_DIR/nvm.sh"
+          nvm use 24.22.1
+
+          cd /home/debian/portfolio/portfolio
+
+          echo "Checking Git repository..."
+
+          if [ "$(git branch --show-current)" != "main" ]; then
+            echo "Error: VPS is not on main branch"
+            exit 1
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Error: Working tree is not clean"
+            exit 1
+          fi
+
+          echo "Pulling latest changes..."
+          GIT_TERMINAL_PROMPT=0 git pull --ff-only origin main
+
+          echo "Installing dependencies..."
+          npm ci --include=dev
+
+          echo "Building portfolio..."
+          npm run build
+
+          echo "Restarting portfolio..."
+          pm2 restart portfolio
+
+          echo "Checking application..."
+          curl --fail --silent --show-error \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            http://127.0.0.1:3010/ > /dev/null
+
+          echo "Portfolio deployed successfully!"
+
+          EOF
+
+      - name: Verify production website
+        run: |
+          curl --fail --silent --show-error \
+            --retry 5 \
+            --retry-delay 3 \
+            https://neyznn.fr/ > /dev/null
+
+          echo "Production website is online!"
